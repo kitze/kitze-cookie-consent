@@ -1,0 +1,87 @@
+{
+  "name": "@kitze/cookie-consent",
+  "version": "0.1.0",
+  "description": "Framework-agnostic GDPR 3-state cookie consent engine and React UI with cookieless-until-opt-in PostHog transitions, DNT/GPC enforcement, bot suppression, and token-safe analytics sanitization.",
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT",
+  "author": "Kitze <kristijan.mkd@gmail.com> (https://kitze.io)",
+  "homepage": "https://github.com/kitze/kitze-cookie-consent#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kitze/kitze-cookie-consent.git"
+  },
+  "bugs": {
+    "url": "https://github.com/kitze/kitze-cookie-consent/issues"
+  },
+  "keywords": [
+    "cookie-consent",
+    "gdpr",
+    "privacy",
+    "posthog",
+    "cookieless",
+    "gpc",
+    "dnt",
+    "react",
+    "typescript",
+    "laravel-rust"
+  ],
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./core": {
+      "types": "./dist/core.d.ts",
+      "import": "./dist/core.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "peerDependencies": {
+    "react": ">=19",
+    "react-dom": ">=19"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "react-dom": {
+      "optional": true
+    }
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "pnpm typecheck && pnpm test && pnpm build"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.3.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "jsdom": "^26.1.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tsup": "^8.4.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}
