@@ -1,7 +1,7 @@
 <!-- readme-sync:repo:start -->
 # kitze\-cookie\-consent
 
-Framework\-agnostic GDPR 3\-state cookie consent engine and React UI with cookieless\-until\-opt\-in PostHog transitions, DNT/Sec\-GPC enforcement, headless bot suppression, and token\-safe analytics sanitization\.
+Framework\-agnostic GDPR 3\-state cookie consent engine and React UI with cookieless\-until\-opt\-in PostHog transitions, DNT/GPC enforcement, and bot suppression
 <!-- readme-sync:repo:end -->
 
 <!-- readme-sync:header:start -->
