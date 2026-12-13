@@ -92,11 +92,19 @@ export const listenForClientErrors = (
   handleError: (error: Error) => void
 ): (() => void) => {
   if (!defaultErrorCleanup) {
-    const cleanup = attachClientErrorListeners(handleError);
-    defaultErrorCleanup = () => {
-      cleanup();
-      defaultErrorCleanup = null;
+    const detach = attachClientErrorListeners(handleError);
+    let disposed = false;
+    const cleanup = () => {
+      if (disposed) {
+        return;
+      }
+      disposed = true;
+      detach();
+      if (defaultErrorCleanup === cleanup) {
+        defaultErrorCleanup = null;
+      }
     };
+    defaultErrorCleanup = cleanup;
   }
   return defaultErrorCleanup;
 };

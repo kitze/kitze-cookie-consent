@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
   type CSSProperties,
@@ -20,7 +21,11 @@ import {
   type ConsentStore,
 } from "../core/consent";
 import type { PostHogConsentController } from "../core/posthog-controller";
-import { useHydrated, useOptionalCookieConsent } from "./context";
+import {
+  invokeConsentChangeCallback,
+  useHydrated,
+  useOptionalCookieConsent,
+} from "./context";
 import { CookieConsentPanel } from "./cookie-consent-panel";
 import {
   DEFAULT_COOKIE_CONSENT_COPY,
@@ -128,6 +133,8 @@ export interface CookieConsentBannerProps {
   serverConsent?: ServerConsentState | null;
   posthogKey?: string;
   onConsentChange?: (state: ConsentState) => void | Promise<void>;
+  /** Invoked when `onConsentChange` throws synchronously or rejects asynchronously. */
+  onConsentChangeError?: (error: unknown, state: ConsentState) => void;
   /** Include the 3rd `Preferences` toggle (`laravel-rust-cookie-consent` companion). */
   showPreferencesCategory?: boolean;
   /** Custom text strings / translations. */
@@ -147,23 +154,34 @@ export const CookieConsentBanner = ({
   serverConsent = null,
   posthogKey,
   onConsentChange,
+  onConsentChangeError,
   showPreferencesCategory: showPreferencesProp,
   copy: copyOverrides,
   classNames,
   unstyled = false,
 }: CookieConsentBannerProps) => {
+  if (
+    storeProp &&
+    analyticsController &&
+    storeProp !== analyticsController.consentStore
+  ) {
+    throw new Error(
+      "CookieConsentBanner received both `store` and `analyticsController` with different ConsentStore instances. Pass the same store to both or omit `store` to use `analyticsController.consentStore`."
+    );
+  }
+
   const ctx = useOptionalCookieConsent();
   const hydrated = useHydrated();
 
   const store = useMemo(
     () =>
       storeProp ??
-      ctx?.store ??
       analyticsController?.consentStore ??
+      ctx?.store ??
       (storageConfig
         ? createConsentStore(storageConfig)
         : standaloneDefaultStore),
-    [storeProp, ctx?.store, analyticsController, storageConfig]
+    [storeProp, analyticsController, ctx?.store, storageConfig]
   );
 
   const subscribeConsent = useCallback(
@@ -179,13 +197,21 @@ export const CookieConsentBanner = ({
 
   const savedConsent = useMemo(
     () =>
-      ctx?.consent ??
+      (!storeProp && !analyticsController ? ctx?.consent : undefined) ??
       parseConsentCookie(rawConsent) ??
       fromServerConsentState(serverConsent),
-    [ctx?.consent, rawConsent, serverConsent]
+    [analyticsController, ctx?.consent, rawConsent, serverConsent, storeProp]
   );
 
   const hasSavedConsent = savedConsent !== null;
+  const shouldPromptInitially =
+    ctx && !storeProp && !analyticsController
+      ? ctx.bannerRequired
+      : serverConsent !== null
+        ? serverConsent.bannerRequired && !hasSavedConsent
+        : !hasSavedConsent;
+  const canDismiss = hasSavedConsent || !shouldPromptInitially;
+
   const showPreferencesCategory =
     showPreferencesProp ?? ctx?.showPreferencesCategory ?? false;
   const privacyHref =
@@ -198,21 +224,23 @@ export const CookieConsentBanner = ({
   const [marketingDraft, setMarketingDraft] = useState(false);
   const [preferencesDraft, setPreferencesDraft] = useState(false);
 
+  const savedConsentRef = useRef(savedConsent);
+  savedConsentRef.current = savedConsent;
+
   useEffect(
     () =>
       store.subscribeOpenPreferences(() => {
-        const current =
-          store.read() ?? fromServerConsentState(serverConsent);
+        const current = store.read() ?? savedConsentRef.current;
         setAnalyticsDraft(current?.analytics ?? false);
         setMarketingDraft(current?.marketing ?? false);
         setPreferencesDraft(current?.preferences ?? false);
         setCustomizing(true);
       }),
-    [serverConsent, store]
+    [store]
   );
 
   useEffect(() => {
-    if (!customizing || !hasSavedConsent) {
+    if (!customizing || !canDismiss) {
       return;
     }
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -222,13 +250,7 @@ export const CookieConsentBanner = ({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [customizing, hasSavedConsent]);
-
-  const shouldPromptInitially = ctx
-    ? ctx.bannerRequired
-    : serverConsent !== null
-      ? serverConsent.bannerRequired && !hasSavedConsent
-      : !hasSavedConsent;
+  }, [canDismiss, customizing]);
 
   const visible = hydrated && (shouldPromptInitially || customizing);
   if (!visible) {
@@ -264,12 +286,17 @@ export const CookieConsentBanner = ({
     } else {
       store.write(nextState, posthogKey);
     }
-    void onConsentChange?.(nextState);
 
     setAnalyticsDraft(nextState.analytics);
     setMarketingDraft(nextState.marketing);
     setPreferencesDraft(nextState.preferences ?? false);
     setCustomizing(false);
+
+    invokeConsentChangeCallback(
+      onConsentChange,
+      nextState,
+      onConsentChangeError
+    );
   };
 
   return (
@@ -291,6 +318,7 @@ export const CookieConsentBanner = ({
             preferencesEnabled={preferencesDraft}
             showPreferencesCategory={showPreferencesCategory}
             hasSavedConsent={hasSavedConsent}
+            canDismiss={canDismiss}
             privacySignalActive={privacySignalActive}
             onToggleAnalytics={setAnalyticsDraft}
             onToggleMarketing={setMarketingDraft}

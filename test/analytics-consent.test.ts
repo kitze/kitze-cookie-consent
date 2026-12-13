@@ -6,6 +6,7 @@ import {
   createPostHogConsentController,
   formatConsentCookie,
   getPostHogInitOptions,
+  listenForClientErrors,
   transitionAnalytics,
   type AnalyticsConsentMode,
   type AnalyticsRuntime,
@@ -166,15 +167,81 @@ describe("PostHog consent transitions", () => {
     ]);
   });
 
-  it("tolerates a client without optional consent methods", () => {
+  it("downgrades granted runtime back to pending by switching to memory, resetting, and clearing storage", () => {
+    const { calls, state } = run("off", ["granted", "pending"]);
+    expect(state).toBe("pending");
+    expect(calls).toStrictEqual([
+      "init",
+      "set_config:memory",
+      "reset",
+      "clearStorage",
+    ]);
+
+    // Without set_config, downgrade falls back to conservative teardown ("denied")
     const fake = fakeDeps();
-    const deps: AnalyticsTransitionDeps = {
+    const limitedDeps: AnalyticsTransitionDeps = {
+      ...fake.deps,
+      client: {
+        init: fake.deps.client.init,
+        opt_out_capturing: fake.deps.client.opt_out_capturing,
+        reset: fake.deps.client.reset,
+      },
+    };
+    expect(transitionAnalytics("granted", "pending", limitedDeps)).toBe(
+      "denied"
+    );
+    expect(fake.calls).toStrictEqual([
+      "opt_out_capturing",
+      "reset",
+      "clearStorage",
+    ]);
+  });
+
+  it("distinguishes supported from unsupported transitions when optional client methods are absent", () => {
+    const fake = fakeDeps();
+    const minimalDeps: AnalyticsTransitionDeps = {
       ...fake.deps,
       client: { init: fake.deps.client.init, reset: fake.deps.client.reset },
     };
-    expect(transitionAnalytics("pending", "granted", deps)).toBe("granted");
-    expect(transitionAnalytics("granted", "denied", deps)).toBe("denied");
+    // Cannot upgrade pending -> granted without set_config
+    expect(transitionAnalytics("pending", "granted", minimalDeps)).toBe(
+      "pending"
+    );
+    // Cannot re-enable denied -> granted without set_config & opt_in_capturing
+    expect(transitionAnalytics("denied", "granted", minimalDeps)).toBe(
+      "denied"
+    );
+    // Teardown to denied still resets and clears storage
+    expect(transitionAnalytics("granted", "denied", minimalDeps)).toBe(
+      "denied"
+    );
+    expect(fake.calls).toStrictEqual(["reset", "clearStorage"]);
   });
+
+  it.each(["opt_out_capturing", "set_config", "reset"] as const)(
+    "isolates SDK exceptions during teardown (%s throws) and still clears storage",
+    (failingStep) => {
+      const fake = fakeDeps();
+      const errors: Array<{ error: unknown; step: string }> = [];
+      const boom = new Error(`${failingStep} boom`);
+
+      const deps: AnalyticsTransitionDeps = {
+        ...fake.deps,
+        onError: (error, step) => errors.push({ error, step }),
+        client: {
+          ...fake.deps.client,
+          [failingStep]: () => {
+            fake.calls.push(`${failingStep}:throw`);
+            throw boom;
+          },
+        },
+      };
+
+      expect(transitionAnalytics("granted", "denied", deps)).toBe("denied");
+      expect(fake.calls.at(-1)).toBe("clearStorage");
+      expect(errors).toStrictEqual([{ error: boom, step: failingStep }]);
+    }
+  );
 });
 
 describe("createPostHogConsentController", () => {
@@ -331,5 +398,89 @@ describe("createPostHogConsentController", () => {
       { app: "zts-rust" }
     );
     controller.destroy();
+  });
+
+  it("reconciles controller runtime when consent cookie is removed (granted -> pending) and publishes denied when teardown throws", () => {
+    const client = createMockClient();
+    const store = createConsentStore({ cookieName: "expire_test_consent" });
+    const controller = createPostHogConsentController({
+      client,
+      apiKey: "phc_expire",
+      apiHost: "/ingest",
+      consentStore: store,
+      getBrowserSignals: humanBrowser,
+      getNavigator: () => ({}),
+    });
+
+    controller.applyConsent({ analytics: true, marketing: false });
+    expect(controller.getRuntime()).toBe("granted");
+    expect(controller.isPersistent()).toBe(true);
+
+    // Simulate consent cookie expiring/disappearing while app stays open
+    document.cookie =
+      "expire_test_consent=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/";
+    expect(controller.consentMode()).toBe("pending");
+    expect(controller.sync()).toBe("pending");
+    expect(controller.getRuntime()).toBe("pending");
+    expect(controller.isPersistent()).toBe(false);
+    expect(client.set_config).toHaveBeenLastCalledWith({
+      persistence: "memory",
+    });
+    expect(client.reset).toHaveBeenCalled();
+
+    // Teardown exception still publishes "denied" to runtime subscribers
+    const onRuntime = vi.fn();
+    const unsub = controller.subscribeRuntime(onRuntime);
+    const transitionErrors: string[] = [];
+    const throwingClient = createMockClient();
+    throwingClient.opt_out_capturing = vi.fn(() => {
+      throw new Error("opt out failed");
+    });
+    const controller2 = createPostHogConsentController({
+      client: throwingClient,
+      apiKey: "phc_throw",
+      apiHost: "/ingest",
+      consentStore: createConsentStore({ cookieName: "throw_test_consent" }),
+      getBrowserSignals: humanBrowser,
+      getNavigator: () => ({}),
+      onTransitionError: (_err, step) => transitionErrors.push(step),
+    });
+    controller2.applyConsent({ analytics: true, marketing: false });
+    expect(controller2.getRuntime()).toBe("granted");
+    window.localStorage.setItem("ph_must_clear", "1");
+
+    controller2.applyConsent({ analytics: false, marketing: false });
+    expect(controller2.getRuntime()).toBe("denied");
+    expect(window.localStorage.getItem("ph_must_clear")).toBeNull();
+    expect(transitionErrors).toEqual(["opt_out_capturing"]);
+
+    unsub();
+    controller.destroy();
+    controller2.destroy();
+  });
+
+  it("prevents stale listenForClientErrors cleanup from invalidating a newer registration", () => {
+    const handlerA = vi.fn();
+    const handlerB = vi.fn();
+    const handlerC = vi.fn();
+
+    const cleanupA = listenForClientErrors(handlerA);
+    cleanupA();
+
+    const cleanupB = listenForClientErrors(handlerB);
+    // Calling stale cleanupA again must NOT clear handlerB's registration
+    cleanupA();
+
+    // Third registration should return handlerB's active cleanup instead of adding duplicates
+    const cleanupC = listenForClientErrors(handlerC);
+    expect(cleanupC).toBe(cleanupB);
+
+    const err = new Error("global boom");
+    window.dispatchEvent(new ErrorEvent("error", { error: err }));
+    expect(handlerA).not.toHaveBeenCalled();
+    expect(handlerB).toHaveBeenCalledTimes(1);
+    expect(handlerC).not.toHaveBeenCalled();
+
+    cleanupB();
   });
 });

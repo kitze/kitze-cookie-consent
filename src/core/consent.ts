@@ -8,6 +8,7 @@ import {
 } from "./config";
 import {
   emitConsentChange,
+  emitConsentInvalidation,
   openPrivacyPreferences,
   subscribeConsentChange,
   subscribeOpenPreferences,
@@ -346,6 +347,8 @@ export interface ConsentStore {
   read: (cookieString?: string) => ConsentState | null;
   readRaw: (cookieString?: string) => string | null;
   write: (state: ConsentState, posthogKey?: string) => ConsentState;
+  /** Returns `false` when the last write could not be persisted to cookies and fell back to in-memory storage. */
+  isPersisted: () => boolean;
   mode: (options?: Omit<ConsentCheckOptions, "config">) => AnalyticsConsentMode;
   isAnalyticsAllowed: (
     options?: Omit<ConsentCheckOptions, "config">
@@ -368,18 +371,116 @@ export const createConsentStore = (
   config?: ConsentStorageConfig
 ): ConsentStore => {
   const resolved = resolveConsentStorageConfig(config);
+  let memoryConsent: ConsentState | null = null;
+  let memoryOptOut: boolean | null = null;
+  let persisted = true;
+
+  const readEffective = (cookieString?: string): ConsentState | null => {
+    if (cookieString !== undefined) {
+      return readConsent(cookieString, resolved);
+    }
+    if (!persisted && memoryConsent !== null) {
+      return { ...memoryConsent };
+    }
+    return readConsent(undefined, resolved);
+  };
+
+  const readEffectiveRaw = (cookieString?: string): string | null => {
+    const parsed = readEffective(cookieString);
+    return parsed ? formatConsentCookie(parsed) : null;
+  };
+
+  const resolveMode = (
+    options?: Omit<ConsentCheckOptions, "config">
+  ): AnalyticsConsentMode => {
+    if (options?.cookieString !== undefined) {
+      return analyticsConsentMode({ ...options, config: resolved });
+    }
+    if (
+      isBrowserPrivacySignalActive(options?.navigator) ||
+      options?.serverConsent?.gpcActive === true
+    ) {
+      return "denied";
+    }
+    if (
+      (!persisted && memoryOptOut === true) ||
+      (persisted &&
+        hasAnalyticsOptOutCookie(undefined, options?.posthogKey, resolved))
+    ) {
+      return "denied";
+    }
+    const consent =
+      readEffective(undefined) ??
+      fromServerConsentState(options?.serverConsent);
+    if (!consent) {
+      return "pending";
+    }
+    return consent.analytics ? "granted" : "denied";
+  };
+
   return {
     config: resolved,
-    read: (cookieString) => readConsent(cookieString, resolved),
-    readRaw: (cookieString) => readConsentRaw(cookieString, resolved),
-    write: (state, posthogKey) => writeConsent(state, resolved, posthogKey),
-    mode: (options) => analyticsConsentMode({ ...options, config: resolved }),
-    isAnalyticsAllowed: (options) =>
-      isAnalyticsConsentAllowed({ ...options, config: resolved }),
-    isMarketingAllowed: (options) =>
-      isMarketingConsentAllowed({ ...options, config: resolved }),
-    isPreferencesAllowed: (options) =>
-      isPreferencesConsentAllowed({ ...options, config: resolved }),
+    read: readEffective,
+    readRaw: readEffectiveRaw,
+    write: (state, posthogKey) => {
+      const didPersist = writeConsentCookie(
+        formatConsentCookie(state),
+        resolved
+      );
+      if (didPersist) {
+        memoryConsent = null;
+        memoryOptOut = null;
+        persisted = true;
+      } else {
+        memoryConsent = { ...state };
+        memoryOptOut = !state.analytics;
+        persisted = false;
+      }
+      if (state.analytics) {
+        clearAnalyticsOptOutCookie(posthogKey, resolved);
+      } else {
+        setAnalyticsOptOutCookie(resolved);
+        clearAnalyticsStorageAndCookies(resolved);
+      }
+      if (!state.marketing) {
+        clearMarketingCookies(resolved);
+      }
+      emitConsentChange(state, resolved.eventPrefix);
+      return state;
+    },
+    isPersisted: () => persisted,
+    mode: resolveMode,
+    isAnalyticsAllowed: (options) => resolveMode(options) === "granted",
+    isMarketingAllowed: (options) => {
+      if (options?.cookieString !== undefined) {
+        return isMarketingConsentAllowed({ ...options, config: resolved });
+      }
+      if (
+        isBrowserPrivacySignalActive(options?.navigator) ||
+        options?.serverConsent?.gpcActive === true
+      ) {
+        return false;
+      }
+      const consent =
+        readEffective(undefined) ??
+        fromServerConsentState(options?.serverConsent);
+      return consent?.marketing === true;
+    },
+    isPreferencesAllowed: (options) => {
+      if (options?.cookieString !== undefined) {
+        return isPreferencesConsentAllowed({ ...options, config: resolved });
+      }
+      if (
+        isBrowserPrivacySignalActive(options?.navigator) ||
+        options?.serverConsent?.gpcActive === true
+      ) {
+        return false;
+      }
+      const consent =
+        readEffective(undefined) ??
+        fromServerConsentState(options?.serverConsent);
+      return consent?.preferences === true;
+    },
     openPreferences: () => openPrivacyPreferences(resolved.eventPrefix),
     subscribeChange: (listener) =>
       subscribeConsentChange(listener, resolved.eventPrefix),
@@ -387,7 +488,12 @@ export const createConsentStore = (
       subscribeOpenPreferences(listener, resolved.eventPrefix),
     clearAnalyticsStorage: () => clearAnalyticsStorageAndCookies(resolved),
     clearMarketingCookies: () => clearMarketingCookies(resolved),
-    clearOptOutCookie: (posthogKey) =>
-      clearAnalyticsOptOutCookie(posthogKey, resolved),
+    clearOptOutCookie: (posthogKey) => {
+      if (!persisted && memoryOptOut === true) {
+        memoryOptOut = false;
+      }
+      clearAnalyticsOptOutCookie(posthogKey, resolved);
+      emitConsentInvalidation(resolved.eventPrefix);
+    },
   };
 };

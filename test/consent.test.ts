@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   analyticsConsentMode,
+  clearAnalyticsOptOutCookie,
   clearServerConsent,
   createConsentStore,
   formatConsentCookie,
@@ -15,13 +16,16 @@ import {
   isPreferencesConsentAllowed,
   isServerPrivacySignalActive,
   parseConsentCookie,
+  parseCookieString,
   redactSensitiveText,
+  resolveConsentStorageConfig,
   sanitizeAnalyticsCaptureEvent,
   sanitizeAnalyticsUrl,
   sanitizeError,
   stripSensitiveAnalyticsProps,
   syncConsentToServer,
   writeConsent,
+  writeConsentCookie,
   type ServerConsentState,
 } from "../src/core";
 
@@ -365,5 +369,148 @@ describe("Privacy-hardened PostHog config & event sanitization", () => {
     expect(sanitized.message).toBe(
       "Auth failed: [redacted] for [redacted-email]"
     );
+  });
+});
+
+describe("Astra storage, config, parser, and cross-tab regression tests", () => {
+  it("preserves Object.prototype property names in parseCookieString and keeps first-occurrence semantics", () => {
+    const parsed = parseCookieString(
+      "constructor=one; toString=two; dup=first; dup=second"
+    );
+    expect(parsed["constructor"]).toBe("one");
+    expect(parsed["toString"]).toBe("two");
+    expect(parsed["dup"]).toBe("first");
+  });
+
+  it("preserves fractional maxAgeDays idempotently and computes 43200s for 0.5 days", () => {
+    const first = resolveConsentStorageConfig({ maxAgeDays: 0.5 });
+    const second = resolveConsentStorageConfig(first);
+    expect(first.maxAgeDays).toBe(0.5);
+    expect(second.maxAgeDays).toBe(0.5);
+
+    const assignments: string[] = [];
+    const originalDescriptor = Object.getOwnPropertyDescriptor(
+      Document.prototype,
+      "cookie"
+    );
+    Object.defineProperty(document, "cookie", {
+      configurable: true,
+      get: () => "",
+      set: (val: string) => {
+        assignments.push(val);
+      },
+    });
+    try {
+      writeConsentCookie("v1:a=1:m=0", { maxAgeDays: 0.5 });
+      const store = createConsentStore({ maxAgeDays: 0.5 });
+      store.write({ analytics: true, marketing: false });
+      expect(assignments[0]).toContain("Max-Age=43200");
+      expect(assignments[1]).toContain("Max-Age=43200");
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(document, "cookie", originalDescriptor);
+      } else {
+        delete (document as unknown as { cookie?: string }).cookie;
+      }
+    }
+  });
+
+  it("restricts clearAnalyticsOptOutCookie to the requested project key when provided", () => {
+    document.cookie = "__ph_opt_in_out_phc_proj_a=0; Path=/";
+    document.cookie = "__ph_opt_in_out_phc_proj_b=0; Path=/";
+
+    clearAnalyticsOptOutCookie("phc_proj_a");
+    expect(document.cookie).not.toContain("__ph_opt_in_out_phc_proj_a=0");
+    expect(document.cookie).toContain("__ph_opt_in_out_phc_proj_b=0");
+
+    // Calling without a project key clears all remaining project markers
+    clearAnalyticsOptOutCookie();
+    expect(document.cookie).not.toContain("__ph_opt_in_out_phc_proj_b=0");
+  });
+
+  it("handles throwing cookie getter, throwing setter, and silently-ignored setter via per-store in-memory fallback", () => {
+    const originalDescriptor = Object.getOwnPropertyDescriptor(
+      Document.prototype,
+      "cookie"
+    );
+
+    try {
+      // 1. Throwing getter + throwing setter
+      Object.defineProperty(document, "cookie", {
+        configurable: true,
+        get: () => {
+          throw new DOMException("Access denied", "SecurityError");
+        },
+        set: () => {
+          throw new DOMException("Access denied", "SecurityError");
+        },
+      });
+
+      const storeThrowing = createConsentStore({ cookieName: "blocked_a" });
+      expect(storeThrowing.read()).toBeNull();
+      expect(storeThrowing.readRaw()).toBeNull();
+
+      storeThrowing.write({ analytics: true, marketing: false });
+      expect(storeThrowing.isPersisted()).toBe(false);
+      expect(storeThrowing.read()).toStrictEqual({
+        analytics: true,
+        marketing: false,
+      });
+      expect(storeThrowing.mode({ navigator: {} })).toBe("granted");
+
+      // 2. Silently ignored setter (returns empty string on readback)
+      Object.defineProperty(document, "cookie", {
+        configurable: true,
+        get: () => "",
+        set: () => {
+          // Silently dropped by restricted browsing context
+        },
+      });
+
+      const storeSilent = createConsentStore({ cookieName: "blocked_b" });
+      storeSilent.write({ analytics: false, marketing: false });
+      expect(storeSilent.isPersisted()).toBe(false);
+      expect(storeSilent.read()).toStrictEqual({
+        analytics: false,
+        marketing: false,
+      });
+      expect(storeSilent.mode({ navigator: {} })).toBe("denied");
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(document, "cookie", originalDescriptor);
+      } else {
+        delete (document as unknown as { cookie?: string }).cookie;
+      }
+    }
+  });
+
+  it("notifies consent subscribers on cross-tab BroadcastChannel, pageshow, and visibilitychange events", () => {
+    const store = createConsentStore({
+      cookieName: "xtab_consent",
+      eventPrefix: "xtab:consent",
+    });
+    const listener = vi.fn();
+    const unsub = store.subscribeChange(listener);
+
+    // pageshow triggers re-check
+    window.dispatchEvent(new Event("pageshow"));
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // visibilitychange to visible triggers re-check
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    // BroadcastChannel from another tab triggers re-check if available
+    if (typeof BroadcastChannel !== "undefined") {
+      const otherTabChannel = new BroadcastChannel("xtab:consent:change");
+      otherTabChannel.postMessage({ type: "change" });
+      otherTabChannel.close();
+    }
+
+    unsub();
   });
 });

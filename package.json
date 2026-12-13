@@ -1,6 +1,6 @@
 {
   "name": "@kitze/cookie-consent",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Framework-agnostic GDPR 3-state cookie consent engine and React UI with cookieless-until-opt-in PostHog transitions, DNT/GPC enforcement, bot suppression, and token-safe analytics sanitization.",
   "type": "module",
   "sideEffects": false,

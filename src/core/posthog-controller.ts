@@ -138,6 +138,8 @@ export interface PostHogConsentControllerOptions {
   getHostname?: () => string;
   sanitizeOptions?: SanitizeCaptureEventOptions;
   extraInitConfig?: Partial<PostHogLikeConfig>;
+  /** Optional error callback invoked when an SDK transition/teardown step throws. */
+  onTransitionError?: (error: unknown, step: string) => void;
 }
 
 export interface PostHogConsentController {
@@ -148,6 +150,11 @@ export interface PostHogConsentController {
   isPersistent: () => boolean;
   getRuntime: () => AnalyticsRuntime;
   subscribeRuntime: (listener: () => void) => () => void;
+  /** Updates the server consent snapshot used by subsequent `consentMode()` and `sync()` calls. */
+  setServerConsent: (serverConsent: ServerConsentState | null) => void;
+  getServerConsent: () => ServerConsentState | null;
+  /** Reference-counted lifecycle attachment; releases global listeners when the last attachment unsubscribes. */
+  attach: () => () => void;
   sync: () => AnalyticsRuntime;
   applyConsent: (state: ConsentState) => ConsentState;
   capture: (
@@ -185,6 +192,38 @@ export const createPostHogConsentController = (
 
   let accountOptOut = false;
   let errorCleanup: (() => void) | null = null;
+  let currentServerConsent: ServerConsentState | null =
+    options.serverConsent ?? null;
+  let attachCount = 0;
+
+  const setServerConsent = (serverConsent: ServerConsentState | null): void => {
+    currentServerConsent = serverConsent;
+  };
+
+  const getServerConsent = (): ServerConsentState | null =>
+    currentServerConsent;
+
+  const detachErrorListeners = (): void => {
+    if (errorCleanup) {
+      errorCleanup();
+      errorCleanup = null;
+    }
+  };
+
+  const attach = (): (() => void) => {
+    attachCount += 1;
+    let released = false;
+    return () => {
+      if (released) {
+        return;
+      }
+      released = true;
+      attachCount = Math.max(0, attachCount - 1);
+      if (attachCount === 0) {
+        detachErrorListeners();
+      }
+    };
+  };
 
   const resolveDomain = (): string => {
     const referrer =
@@ -204,7 +243,7 @@ export const createPostHogConsentController = (
       cookieString: options.getCookieString?.(),
       navigator: options.getNavigator ? options.getNavigator() : undefined,
       posthogKey: apiKey,
-      serverConsent: options.serverConsent,
+      serverConsent: currentServerConsent,
     });
   };
 
@@ -260,6 +299,7 @@ export const createPostHogConsentController = (
     const domain = resolveDomain();
     const next = transitionAnalytics(runtimeStore.get(), mode, {
       clearStorage: () => consentStore.clearAnalyticsStorage(),
+      onError: options.onTransitionError,
       client: {
         init: (config) => {
           options.client.init(apiKey, config);
@@ -344,10 +384,8 @@ export const createPostHogConsentController = (
   };
 
   const destroy = (): void => {
-    if (errorCleanup) {
-      errorCleanup();
-      errorCleanup = null;
-    }
+    attachCount = 0;
+    detachErrorListeners();
   };
 
   return {
@@ -358,6 +396,9 @@ export const createPostHogConsentController = (
     isPersistent,
     getRuntime: () => runtimeStore.get(),
     subscribeRuntime: (listener) => runtimeStore.subscribe(listener),
+    setServerConsent,
+    getServerConsent,
+    attach,
     sync,
     applyConsent,
     capture,

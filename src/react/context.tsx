@@ -4,6 +4,8 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
+  useState,
   useSyncExternalStore,
   type ReactNode,
 } from "react";
@@ -37,6 +39,7 @@ const noopSubscribe = () => () => {
 const getHydratedClient = () => true;
 const getHydratedServer = () => false;
 const getNullSnapshot = () => null;
+const getEmptySnapshot = () => "";
 const getServerRuntimeSnapshot = (): AnalyticsRuntime => "off";
 
 export const useHydrated = (): boolean =>
@@ -44,12 +47,52 @@ export const useHydrated = (): boolean =>
 
 const defaultStore = createConsentStore();
 
+export const invokeConsentChangeCallback = (
+  callback: ((state: ConsentState) => void | Promise<void>) | undefined,
+  state: ConsentState,
+  onError?: (error: unknown, state: ConsentState) => void
+): void => {
+  if (!callback) {
+    return;
+  }
+  try {
+    const result = callback(state);
+    if (
+      result !== null &&
+      result !== undefined &&
+      (typeof result === "object" || typeof result === "function") &&
+      typeof (result as PromiseLike<void>).then === "function"
+    ) {
+      void Promise.resolve(result).catch((error: unknown) => {
+        onError?.(error, state);
+      });
+    }
+  } catch (error: unknown) {
+    onError?.(error, state);
+  }
+};
+
+const resolveServerOnlyAnalyticsMode = (
+  serverConsent: ServerConsentState | null | undefined
+): AnalyticsConsentMode => {
+  if (serverConsent?.gpcActive) {
+    return "denied";
+  }
+  const fromServer = fromServerConsentState(serverConsent);
+  if (!fromServer) {
+    return "pending";
+  }
+  return fromServer.analytics ? "granted" : "denied";
+};
+
 export interface CookieConsentContextValue {
   store: ConsentStore;
   hydrated: boolean;
   consent: ConsentState | null;
   consentRaw: string | null;
   hasSavedConsent: boolean;
+  /** `false` when the last local consent write could not be persisted to cookies and used an in-memory fallback. */
+  storagePersisted: boolean;
   analyticsMode: AnalyticsConsentMode;
   analyticsAllowed: boolean;
   marketingAllowed: boolean;
@@ -83,8 +126,17 @@ export interface CookieConsentProviderProps {
   syncToServer?: boolean;
   serverEndpoint?: string;
   serverHeaders?: Record<string, string>;
+  /** Invoked when a server consent sync POST fails. */
+  onServerSyncError?: (error: unknown, state: ConsentState) => void;
+  /** Invoked when the latest server consent sync POST succeeds with a JSON payload. */
+  onServerSyncSuccess?: (
+    serverState: ServerConsentState,
+    state: ConsentState
+  ) => void;
   posthogKey?: string;
   onConsentChange?: (state: ConsentState) => void | Promise<void>;
+  /** Invoked when `onConsentChange` throws synchronously or rejects asynchronously. */
+  onConsentChangeError?: (error: unknown, state: ConsentState) => void;
   privacyHref?: string;
   LinkComponent?: ConsentLinkComponent;
   showPreferencesCategory?: boolean;
@@ -95,16 +147,29 @@ export const CookieConsentProvider = ({
   storageConfig,
   store: providedStore,
   analyticsController,
-  serverConsent = null,
+  serverConsent: serverConsentProp,
   syncToServer = false,
   serverEndpoint,
   serverHeaders,
+  onServerSyncError,
+  onServerSyncSuccess,
   posthogKey,
   onConsentChange,
+  onConsentChangeError,
   privacyHref,
   LinkComponent = DefaultConsentLink,
   showPreferencesCategory = false,
 }: CookieConsentProviderProps) => {
+  if (
+    providedStore &&
+    analyticsController &&
+    providedStore !== analyticsController.consentStore
+  ) {
+    throw new Error(
+      "CookieConsentProvider received both `store` and `analyticsController` with different ConsentStore instances. Pass the same store to both or omit `store` to use `analyticsController.consentStore`."
+    );
+  }
+
   const store = useMemo(
     () =>
       providedStore ??
@@ -115,18 +180,62 @@ export const CookieConsentProvider = ({
 
   const hydrated = useHydrated();
 
+  const [acknowledgedServerConsent, setAcknowledgedServerConsent] =
+    useState<ServerConsentState | null>(null);
+  const lastServerConsentPropRef = useRef(serverConsentProp);
+  if (lastServerConsentPropRef.current !== serverConsentProp) {
+    lastServerConsentPropRef.current = serverConsentProp;
+    if (acknowledgedServerConsent !== null) {
+      setAcknowledgedServerConsent(null);
+    }
+  }
+
+  const effectiveServerConsent: ServerConsentState | null =
+    serverConsentProp !== undefined
+      ? (acknowledgedServerConsent ?? serverConsentProp)
+      : (acknowledgedServerConsent ??
+        analyticsController?.getServerConsent() ??
+        null);
+
   const subscribeConsent = useCallback(
     (listener: () => void) => store.subscribeChange(listener),
     [store]
   );
 
-  const getClientConsentRaw = useCallback(() => store.readRaw(), [store]);
+  const getClientStoreSnapshot = useCallback(() => {
+    const raw = store.readRaw() ?? "";
+    const mode = store.mode({
+      posthogKey,
+      serverConsent: effectiveServerConsent,
+    });
+    const persistedFlag = store.isPersisted() ? "1" : "0";
+    return `${raw}\u0000${mode}\u0000${persistedFlag}`;
+  }, [effectiveServerConsent, posthogKey, store]);
 
-  const consentRaw = useSyncExternalStore(
+  const storeSnapshot = useSyncExternalStore(
     subscribeConsent,
-    getClientConsentRaw,
-    getNullSnapshot
+    getClientStoreSnapshot,
+    getEmptySnapshot
   );
+
+  const parsedSnapshot = useMemo(() => {
+    if (!hydrated || !storeSnapshot) {
+      return {
+        consentRaw: null as string | null,
+        clientMode: null as AnalyticsConsentMode | null,
+        storagePersisted: true,
+      };
+    }
+    const [rawPart, modePart, persistedPart] = storeSnapshot.split("\u0000");
+    return {
+      consentRaw: rawPart ? rawPart : null,
+      clientMode: (modePart as AnalyticsConsentMode | undefined) ?? null,
+      storagePersisted: persistedPart !== "0",
+    };
+  }, [hydrated, storeSnapshot]);
+
+  const consentRaw = parsedSnapshot.consentRaw;
+  const storagePersisted = parsedSnapshot.storagePersisted;
 
   const subscribeRuntime = useCallback(
     (listener: () => void) =>
@@ -150,9 +259,30 @@ export const CookieConsentProvider = ({
     getServerRuntimeSnapshot
   );
 
+  // Reference-counted attachment lifecycle so global error listeners are released on unmount
   useEffect(() => {
-    analyticsController?.sync();
-  }, [analyticsController, consentRaw]);
+    if (!analyticsController) {
+      return;
+    }
+    return analyticsController.attach();
+  }, [analyticsController]);
+
+  // Keep controller's server consent snapshot converged with provider before syncing
+  useEffect(() => {
+    if (!analyticsController) {
+      return;
+    }
+    if (serverConsentProp !== undefined || acknowledgedServerConsent !== null) {
+      analyticsController.setServerConsent(effectiveServerConsent);
+    }
+    analyticsController.sync();
+  }, [
+    acknowledgedServerConsent,
+    analyticsController,
+    effectiveServerConsent,
+    serverConsentProp,
+    storeSnapshot,
+  ]);
 
   const parsedClientConsent = useMemo(
     () => parseConsentCookie(consentRaw),
@@ -160,8 +290,8 @@ export const CookieConsentProvider = ({
   );
 
   const consent = useMemo(
-    () => parsedClientConsent ?? fromServerConsentState(serverConsent),
-    [parsedClientConsent, serverConsent]
+    () => parsedClientConsent ?? fromServerConsentState(effectiveServerConsent),
+    [parsedClientConsent, effectiveServerConsent]
   );
 
   const hasSavedConsent = consent !== null;
@@ -169,9 +299,10 @@ export const CookieConsentProvider = ({
   const privacySignalActive = useMemo(
     () =>
       Boolean(
-        serverConsent?.gpcActive || (hydrated && isBrowserPrivacySignalActive())
+        effectiveServerConsent?.gpcActive ||
+          (hydrated && isBrowserPrivacySignalActive())
       ),
-    [hydrated, serverConsent?.gpcActive]
+    [hydrated, effectiveServerConsent?.gpcActive]
   );
 
   const analyticsMode = useMemo<AnalyticsConsentMode>(() => {
@@ -184,8 +315,19 @@ export const CookieConsentProvider = ({
       }
       return consent.analytics ? "granted" : "denied";
     }
-    return store.mode({ posthogKey, serverConsent });
-  }, [consent, hydrated, posthogKey, privacySignalActive, serverConsent, store]);
+    return (
+      parsedSnapshot.clientMode ??
+      store.mode({ posthogKey, serverConsent: effectiveServerConsent })
+    );
+  }, [
+    consent,
+    effectiveServerConsent,
+    hydrated,
+    parsedSnapshot.clientMode,
+    posthogKey,
+    privacySignalActive,
+    store,
+  ]);
 
   const analyticsAllowed = analyticsMode === "granted";
   const marketingAllowed = !privacySignalActive && consent?.marketing === true;
@@ -193,13 +335,30 @@ export const CookieConsentProvider = ({
     !privacySignalActive && consent?.preferences === true;
 
   const bannerRequired =
-    serverConsent !== null
-      ? serverConsent.bannerRequired && !hasSavedConsent
+    effectiveServerConsent !== null
+      ? effectiveServerConsent.bannerRequired && !hasSavedConsent
       : !hasSavedConsent;
 
-  const resolvedEndpoint = serverEndpoint ?? serverConsent?.endpoint;
+  const resolvedEndpoint = serverEndpoint ?? effectiveServerConsent?.endpoint;
   const resolvedPrivacyHref =
-    privacyHref ?? serverConsent?.privacyUrl ?? "/privacy";
+    privacyHref ?? effectiveServerConsent?.privacyUrl ?? "/privacy";
+
+  // Serialized server sync queue to prevent out-of-order concurrent POST updates
+  const serverSyncQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const serverSyncSeqRef = useRef(0);
+  const onServerSyncErrorRef = useRef(onServerSyncError);
+  onServerSyncErrorRef.current = onServerSyncError;
+  const onServerSyncSuccessRef = useRef(onServerSyncSuccess);
+  onServerSyncSuccessRef.current = onServerSyncSuccess;
+  const onConsentChangeErrorRef = useRef(onConsentChangeError);
+  onConsentChangeErrorRef.current = onConsentChangeError;
+  const isMountedRef = useRef(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const applyConsent = useCallback(
     (state: ConsentState): ConsentState => {
@@ -218,14 +377,36 @@ export const CookieConsentProvider = ({
       }
 
       if (syncToServer && resolvedEndpoint) {
-        void syncConsentToServer(resolvedEndpoint, normalized, {
-          headers: serverHeaders,
-        }).catch(() => {
-          // Non-fatal: local consent cookie is already updated.
-        });
+        const seq = ++serverSyncSeqRef.current;
+        const headersSnapshot = serverHeaders ? { ...serverHeaders } : undefined;
+        const endpointSnapshot = resolvedEndpoint;
+        serverSyncQueueRef.current = serverSyncQueueRef.current
+          .catch(() => undefined)
+          .then(async () => {
+            const ack = await syncConsentToServer(endpointSnapshot, normalized, {
+              headers: headersSnapshot,
+            });
+            if (seq === serverSyncSeqRef.current && ack) {
+              if (isMountedRef.current) {
+                setAcknowledgedServerConsent(ack);
+              }
+              onServerSyncSuccessRef.current?.(ack, normalized);
+            }
+          })
+          .catch((error: unknown) => {
+            if (seq === serverSyncSeqRef.current) {
+              onServerSyncErrorRef.current?.(error, normalized);
+            }
+          });
       }
 
-      void onConsentChange?.(normalized);
+      invokeConsentChangeCallback(
+        onConsentChange,
+        normalized,
+        (error, failedState) => {
+          onConsentChangeErrorRef.current?.(error, failedState);
+        }
+      );
       return normalized;
     },
     [
@@ -271,6 +452,7 @@ export const CookieConsentProvider = ({
       consent,
       consentRaw,
       hasSavedConsent,
+      storagePersisted,
       analyticsMode,
       analyticsAllowed,
       marketingAllowed,
@@ -292,6 +474,7 @@ export const CookieConsentProvider = ({
       consent,
       consentRaw,
       hasSavedConsent,
+      storagePersisted,
       analyticsMode,
       analyticsAllowed,
       marketingAllowed,
@@ -331,7 +514,7 @@ export const useCookieConsent = (): CookieConsentContextValue => {
 
 /**
  * Standalone `useSyncExternalStore` hook returning the parsed consent state
- * (works with or without `<CookieConsentProvider>`).
+ * (inherits `<CookieConsentProvider>`'s resolved state when called without overrides).
  */
 export const useConsentState = (
   storeOverride?: ConsentStore
@@ -344,12 +527,18 @@ export const useConsentState = (
   );
   const getSnapshot = useCallback(() => store.readRaw(), [store]);
   const raw = useSyncExternalStore(subscribe, getSnapshot, getNullSnapshot);
-  return useMemo(() => parseConsentCookie(raw), [raw]);
+  const parsed = useMemo(() => parseConsentCookie(raw), [raw]);
+
+  if (!storeOverride && ctx) {
+    return ctx.consent;
+  }
+  return parsed;
 };
 
 /**
  * Standalone `useSyncExternalStore` hook returning the 3-state GDPR analytics
  * consent mode (`"pending" | "granted" | "denied"`).
+ * Inherits `<CookieConsentProvider>`'s resolved mode when called without overrides.
  */
 export const useAnalyticsConsentMode = (options?: {
   store?: ConsentStore;
@@ -357,40 +546,49 @@ export const useAnalyticsConsentMode = (options?: {
   serverConsent?: ServerConsentState | null;
 }): AnalyticsConsentMode => {
   const ctx = useOptionalCookieConsent();
+  const hasExplicitOverrides = Boolean(
+    options?.store !== undefined ||
+      options?.posthogKey !== undefined ||
+      options?.serverConsent !== undefined
+  );
+
   const store = options?.store ?? ctx?.store ?? defaultStore;
-  const hydrated = useHydrated();
+  const posthogKey = options?.posthogKey;
+  const serverConsent = options?.serverConsent;
+
   const subscribe = useCallback(
     (listener: () => void) => store.subscribeChange(listener),
     [store]
   );
-  const getSnapshot = useCallback(() => store.readRaw(), [store]);
-  const raw = useSyncExternalStore(subscribe, getSnapshot, getNullSnapshot);
+  const getClientSnapshot = useCallback(
+    () => store.mode({ posthogKey, serverConsent }),
+    [posthogKey, serverConsent, store]
+  );
+  const getServerSnapshot = useCallback(
+    () => resolveServerOnlyAnalyticsMode(serverConsent),
+    [serverConsent]
+  );
 
-  return useMemo(() => {
-    if (!hydrated) {
-      if (options?.serverConsent?.gpcActive) {
-        return "denied";
-      }
-      const fromServer = fromServerConsentState(options?.serverConsent);
-      if (!fromServer) {
-        return "pending";
-      }
-      return fromServer.analytics ? "granted" : "denied";
-    }
-    void raw;
-    return store.mode({
-      posthogKey: options?.posthogKey,
-      serverConsent: options?.serverConsent,
-    });
-  }, [hydrated, options?.posthogKey, options?.serverConsent, raw, store]);
+  const standaloneMode = useSyncExternalStore(
+    subscribe,
+    getClientSnapshot,
+    getServerSnapshot
+  );
+
+  if (!hasExplicitOverrides && ctx) {
+    return ctx.analyticsMode;
+  }
+  return standaloneMode;
 };
 
 /**
  * Subscribes to the active analytics runtime (`"off" | "pending" | "granted" | "denied"`).
+ * Inherits `<CookieConsentProvider>`'s controller runtime when called without arguments.
  */
 export const useAnalyticsRuntime = (
   controller?: PostHogConsentController
 ): AnalyticsRuntime => {
+  const ctx = useOptionalCookieConsent();
   const subscribe = useCallback(
     (listener: () => void) =>
       controller
@@ -402,9 +600,14 @@ export const useAnalyticsRuntime = (
     () => (controller ? controller.getRuntime() : getAnalyticsRuntime()),
     [controller]
   );
-  return useSyncExternalStore(
+  const directRuntime = useSyncExternalStore(
     subscribe,
     getSnapshot,
     getServerRuntimeSnapshot
   );
+
+  if (!controller && ctx) {
+    return ctx.analyticsRuntime;
+  }
+  return directRuntime;
 };

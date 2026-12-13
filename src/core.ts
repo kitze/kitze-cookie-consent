@@ -26,15 +26,18 @@ export {
   isMatchingCookieDomain,
   parseCookieString,
   readCookieValue,
+  readDocumentCookieSafe,
   setAnalyticsOptOutCookie,
   writeBrowserCookie,
   writeConsentCookie,
+  type CookieReadResult,
 } from "./core/consent-storage";
 
 export {
   CONSENT_CHANGE_EVENT,
   OPEN_PREFERENCES_EVENT,
   emitConsentChange,
+  emitConsentInvalidation,
   getConsentChangeEventName,
   getOpenPreferencesEventName,
   openPrivacyPreferences,

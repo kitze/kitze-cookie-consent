@@ -232,6 +232,8 @@ export interface CookieConsentPanelProps {
   preferencesEnabled?: boolean;
   showPreferencesCategory?: boolean;
   hasSavedConsent: boolean;
+  /** Whether the panel can be dismissed without submitting a decision (defaults to `hasSavedConsent`). */
+  canDismiss?: boolean;
   privacySignalActive: boolean;
   onToggleAnalytics: (next: boolean) => void;
   onToggleMarketing: (next: boolean) => void;
@@ -251,6 +253,7 @@ export const CookieConsentPanel = ({
   preferencesEnabled = false,
   showPreferencesCategory = false,
   hasSavedConsent,
+  canDismiss = hasSavedConsent,
   privacySignalActive,
   onToggleAnalytics,
   onToggleMarketing,
@@ -304,7 +307,7 @@ export const CookieConsentPanel = ({
             {copy.panelDescription}
           </p>
         </div>
-        {hasSavedConsent && (
+        {canDismiss && (
           <button
             type="button"
             aria-label={copy.closeLabel}

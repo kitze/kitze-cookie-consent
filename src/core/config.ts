@@ -78,7 +78,7 @@ export const resolveConsentStorageConfig = (
     typeof config?.maxAgeDays === "number" &&
     Number.isFinite(config.maxAgeDays) &&
     config.maxAgeDays > 0
-      ? Math.floor(config.maxAgeDays)
+      ? config.maxAgeDays
       : DEFAULT_CONSENT_DAYS,
   sameSite: config?.sameSite ?? "Lax",
   marketingCookies: config?.marketingCookies ?? DEFAULT_MARKETING_COOKIES,

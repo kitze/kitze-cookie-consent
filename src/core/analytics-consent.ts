@@ -59,6 +59,7 @@ export interface AnalyticsTransitionDeps {
   clearStorage: () => void;
   client: ConsentAwareAnalyticsClient;
   initOptions: (mode: "granted" | "pending") => Partial<PostHogLikeConfig>;
+  onError?: (error: unknown, step: string) => void;
 }
 
 /**
@@ -71,37 +72,112 @@ export const analyticsPersistence = (
 ): AnalyticsPersistenceMode =>
   mode === "granted" ? PERSISTENT_ANALYTICS : COOKIELESS_ANALYTICS;
 
+const runIsolated = (
+  step: string,
+  fn: (() => void) | undefined,
+  onError?: (error: unknown, step: string) => void
+): boolean => {
+  if (!fn) {
+    return true;
+  }
+  try {
+    fn();
+    return true;
+  } catch (error: unknown) {
+    onError?.(error, step);
+    return false;
+  }
+};
+
 /**
  * Moves PostHog between consent states and returns the new runtime state.
- * - `pending`: initialize cookieless (`memory` persistence) and capture anonymously.
- * - `granted`: initialize persistent (`localStorage+cookie`), or upgrade a cookieless instance in place.
- * - `denied`: opt out, drop in-memory IDs and clear every `ph_*` cookie/storage key.
+ * - `pending`: initialize cookieless (`memory` persistence) and capture anonymously,
+ *   or downgrade a previously `granted` instance back to `memory` + reset + clear storage.
+ * - `granted`: initialize persistent (`localStorage+cookie`), or upgrade a cookieless/denied
+ *   instance in place when the client supports the required reconfiguration methods.
+ * - `denied`: opt out, drop in-memory IDs and clear every `ph_*` cookie/storage key with
+ *   exception isolation so storage cleanup is always attempted.
  * A denied page never returns to `pending`: that would need PostHog's opt-in
  * marker in storage, which the visitor has not agreed to.
  */
 export const transitionAnalytics = (
   current: AnalyticsRuntime,
   next: AnalyticsConsentMode,
-  { clearStorage, client, initOptions }: AnalyticsTransitionDeps
+  { clearStorage, client, initOptions, onError }: AnalyticsTransitionDeps
 ): AnalyticsRuntime => {
   if (next === "denied") {
-    if (current === "pending" || current === "granted") {
-      client.opt_out_capturing?.();
-      // Back to memory first so reset() cannot re-persist a fresh anonymous ID.
-      client.set_config?.({ persistence: COOKIELESS_ANALYTICS });
-      client.reset();
+    try {
+      if (current === "pending" || current === "granted") {
+        runIsolated(
+          "opt_out_capturing",
+          client.opt_out_capturing ? () => client.opt_out_capturing?.() : undefined,
+          onError
+        );
+        // Back to memory first so reset() cannot re-persist a fresh anonymous ID.
+        runIsolated(
+          "set_config",
+          client.set_config
+            ? () => client.set_config?.({ persistence: COOKIELESS_ANALYTICS })
+            : undefined,
+          onError
+        );
+        runIsolated("reset", () => client.reset(), onError);
+      }
+    } finally {
+      runIsolated("clearStorage", clearStorage, onError);
     }
-    clearStorage();
     return current === "off" ? "off" : "denied";
   }
+
   if (current === "off") {
     client.init(initOptions(next));
     return next;
   }
+
+  if (next === "pending" && current === "granted") {
+    if (typeof client.set_config !== "function") {
+      // Client cannot downgrade persistence in place; fall back to conservative teardown.
+      try {
+        runIsolated(
+          "opt_out_capturing",
+          client.opt_out_capturing
+            ? () => client.opt_out_capturing?.()
+            : undefined,
+          onError
+        );
+        runIsolated("reset", () => client.reset(), onError);
+      } finally {
+        runIsolated("clearStorage", clearStorage, onError);
+      }
+      return "denied";
+    }
+
+    let ok = true;
+    try {
+      ok =
+        runIsolated(
+          "set_config",
+          () => client.set_config?.({ persistence: COOKIELESS_ANALYTICS }),
+          onError
+        ) && ok;
+      ok = runIsolated("reset", () => client.reset(), onError) && ok;
+    } finally {
+      ok = runIsolated("clearStorage", clearStorage, onError) && ok;
+    }
+    return ok ? "pending" : "denied";
+  }
+
   if (next === "granted" && current !== "granted") {
-    client.set_config?.({ persistence: PERSISTENT_ANALYTICS });
+    if (typeof client.set_config !== "function") {
+      return current;
+    }
+    if (current === "denied" && typeof client.opt_in_capturing !== "function") {
+      return current;
+    }
+    client.set_config({ persistence: PERSISTENT_ANALYTICS });
     client.opt_in_capturing?.();
     return "granted";
   }
+
   return current;
 };

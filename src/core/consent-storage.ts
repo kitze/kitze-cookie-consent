@@ -31,14 +31,30 @@ const formatDomainAttribute = (cookieDomain: string): string => {
   return `.${root}`;
 };
 
+export interface CookieReadResult {
+  readonly available: boolean;
+  readonly value: string;
+}
+
+export const readDocumentCookieSafe = (): CookieReadResult => {
+  if (globalThis.document === undefined) {
+    return { available: false, value: "" };
+  }
+  try {
+    return { available: true, value: document.cookie };
+  } catch {
+    return { available: false, value: "" };
+  }
+};
+
 export const getCookieString = (override?: string): string =>
-  override ?? (globalThis.document === undefined ? "" : document.cookie);
+  override ?? readDocumentCookieSafe().value;
 
 export const parseCookieString = (
   cookieString?: string
 ): Record<string, string> => {
   const source = getCookieString(cookieString);
-  const result: Record<string, string> = {};
+  const result = Object.create(null) as Record<string, string>;
   if (!source) {
     return result;
   }
@@ -53,7 +69,7 @@ export const parseCookieString = (
     }
     const key = trimmed.slice(0, separator).trim();
     const val = trimmed.slice(separator + 1);
-    if (key && !(key in result)) {
+    if (key && !Object.hasOwn(result, key)) {
       result[key] = val;
     }
   }
@@ -94,6 +110,18 @@ const resolveDomainForCurrentHost = (
   return undefined;
 };
 
+const writeDocumentCookieSafe = (cookieAssignment: string): boolean => {
+  if (globalThis.document === undefined) {
+    return false;
+  }
+  try {
+    document.cookie = cookieAssignment;
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 export const writeBrowserCookie = (
   name: string,
   value: string,
@@ -104,9 +132,9 @@ export const writeBrowserCookie = (
     sameSite?: "Lax" | "Strict" | "None";
     secure?: boolean;
   }
-): void => {
+): boolean => {
   if (globalThis.document === undefined) {
-    return;
+    return false;
   }
   const maxAgeDays = options?.maxAgeDays ?? 365;
   const maxAgeSeconds = Math.max(0, Math.floor(maxAgeDays * 86_400));
@@ -124,7 +152,7 @@ export const writeBrowserCookie = (
   if (options?.secure) {
     segments.push("Secure");
   }
-  document.cookie = segments.join("; ");
+  return writeDocumentCookieSafe(segments.join("; "));
 };
 
 export const expireCookieEverywhere = (
@@ -148,7 +176,7 @@ export const expireCookieEverywhere = (
   if (secure) {
     baseParts.push("Secure");
   }
-  document.cookie = baseParts.join("; ");
+  writeDocumentCookieSafe(baseParts.join("; "));
 
   if (
     resolved.cookieDomain &&
@@ -156,38 +184,53 @@ export const expireCookieEverywhere = (
       (globalThis.window !== undefined &&
         isMatchingCookieDomain(window.location.hostname, resolved.cookieDomain)))
   ) {
-    document.cookie = [
-      ...baseParts,
-      `Domain=${formatDomainAttribute(resolved.cookieDomain)}`,
-    ].join("; ");
+    writeDocumentCookieSafe(
+      [
+        ...baseParts,
+        `Domain=${formatDomainAttribute(resolved.cookieDomain)}`,
+      ].join("; ")
+    );
   }
 };
 
 export const writeConsentCookie = (
   value: string,
   config?: ConsentStorageConfig
-): void => {
+): boolean => {
   if (globalThis.document === undefined) {
-    return;
+    return false;
   }
   const resolved = resolveConsentStorageConfig(config);
-  writeBrowserCookie(resolved.cookieName, value, {
+  const wrote = writeBrowserCookie(resolved.cookieName, value, {
     domain: resolveDomainForCurrentHost(resolved),
     maxAgeDays: resolved.maxAgeDays,
     path: "/",
     sameSite: resolved.sameSite,
     secure: isSecureContextProtocol(),
   });
+  if (!wrote) {
+    return false;
+  }
+  // Verify persistence by reading back the canonical value.
+  const readBack = readCookieValue(resolved.cookieName);
+  if (readBack === null) {
+    return false;
+  }
+  try {
+    return decodeURIComponent(readBack.trim()) === value;
+  } catch {
+    return readBack.trim() === value;
+  }
 };
 
 export const setAnalyticsOptOutCookie = (
   config?: ConsentStorageConfig
-): void => {
+): boolean => {
   if (globalThis.document === undefined) {
-    return;
+    return false;
   }
   const resolved = resolveConsentStorageConfig(config);
-  writeBrowserCookie(resolved.optOutCookieName, "1", {
+  return writeBrowserCookie(resolved.optOutCookieName, "1", {
     domain: resolveDomainForCurrentHost(resolved),
     maxAgeDays: resolved.maxAgeDays,
     path: "/",
@@ -207,6 +250,7 @@ export const clearAnalyticsOptOutCookie = (
   expireCookieEverywhere(resolved.optOutCookieName, resolved, true);
   if (posthogKey) {
     expireCookieEverywhere(`__ph_opt_in_out_${posthogKey}`, resolved, true);
+    return;
   }
   for (const cookieName of Object.keys(parseCookieString())) {
     if (cookieName.startsWith("__ph_opt_in_out_")) {
